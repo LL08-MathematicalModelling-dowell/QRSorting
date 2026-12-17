@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   Loader2,
@@ -106,8 +106,15 @@ const ReportDashboard = () => {
 
   // Audio Player States
   const [audioUrl, setAudioUrl] = useState(null);
+  const [audioType, setAudioType] = useState('audio/webm');
   const [audioLoading, setAudioLoading] = useState(false);
   const [audioError, setAudioError] = useState(null);
+
+  // On-the-Go Fallback Transcription States
+  const [autoTranscripts, setAutoTranscripts] = useState({});
+  const [transcribingAudio, setTranscribingAudio] = useState({});
+  const [transcriptionErrors, setTranscriptionErrors] = useState({});
+  const attemptedTranscriptionsRef = useRef(new Set());
 
   // Fetch Client Info once on mount
   useEffect(() => {
@@ -116,7 +123,7 @@ const ReportDashboard = () => {
     let isMounted = true;
     const fetchClientInfo = async () => {
       try {
-        const res = await fetch(`${import.meta.env.VITE_CLIENT_INFO_API}${rawId}`);
+        const res = await fetch(`https://location-map-a89a.onrender.com/api/get_client_info/${rawId}`);
         if (res.ok) {
           const data = await res.json();
           if (data && data.success && isMounted) {
@@ -234,10 +241,15 @@ const ReportDashboard = () => {
   }, [filteredFeedbacks.length, selectedIndex]);
 
   const feedback = filteredFeedbacks[selectedIndex] || filteredFeedbacks[0] || {};
-  const gridfsFileId = feedback.gridfs_file_id;
+  const gridfsFileId =
+    feedback.gridfs_file_id ||
+    feedback.audio_analysis?.gridfs_file_id ||
+    feedback.metadata?.gridfs_file_id;
 
+  // Fetch signed audio URL when active feedback changes
   useEffect(() => {
     let isMounted = true;
+
     const fetchAudioSignedUrl = async () => {
       if (!gridfsFileId) {
         setAudioUrl(null);
@@ -250,11 +262,14 @@ const ReportDashboard = () => {
         setAudioError(null);
 
         const response = await merchantOrderAPI.getMediaFiles(gridfsFileId);
-        const signedUrl = response?.data?.signed_url;
+        const fileData = response?.fileData || response?.data?.fileData || response?.data || {};
+        const signedUrl = fileData?.signed_url || response?.signed_url;
+        const contentType = fileData?.content_type || 'audio/webm';
 
         if (isMounted) {
           if (signedUrl) {
-            setAudioUrl(`${import.meta.env.VITE_DATACUBE_DOMAIN}${signedUrl}`);
+            setAudioUrl(signedUrl);
+            setAudioType(contentType);
           } else {
             setAudioError('Audio file URL not available.');
           }
@@ -278,13 +293,111 @@ const ReportDashboard = () => {
     };
   }, [gridfsFileId, feedback._id]);
 
-  const handleTranslate = async (feedback) => {
+  // Automatic Fallback Transcription when feedback has no transcript and audioUrl is ready
+  useEffect(() => {
     const feedbackId = feedback._id;
-    const defaultPlaceholderText = "No transcript text available.";
+    const existingTranscript = feedback.transcript && feedback.transcript.trim();
+
+    if (
+      !feedbackId ||
+      !audioUrl ||
+      audioLoading ||
+      existingTranscript ||
+      autoTranscripts[feedbackId] ||
+      attemptedTranscriptionsRef.current.has(feedbackId)
+    ) {
+      return;
+    }
+
+    let isMounted = true;
+    attemptedTranscriptionsRef.current.add(feedbackId);
+
+    const transcribeAudioOnTheGo = async () => {
+      try {
+        setTranscribingAudio((prev) => ({ ...prev, [feedbackId]: true }));
+        setTranscriptionErrors((prev) => ({ ...prev, [feedbackId]: null }));
+
+        // 1. Download audio stream as Blob
+        const audioResponse = await fetch(audioUrl);
+        if (!audioResponse.ok) {
+          throw new Error(`Failed to fetch audio stream (${audioResponse.status})`);
+        }
+        const audioBlob = await audioResponse.blob();
+
+        // 2. Normalize filename extension to mp3 or webm as expected by the API
+        const rawSubtype = (audioType.split('/')[1] || 'webm').split(';')[0].toLowerCase();
+        const fileExt = rawSubtype === 'mpeg' || rawSubtype === 'mp3' ? 'mp3' : 'webm';
+
+        // 3. Build multipart FormData payload
+        const formData = new FormData();
+        formData.append('audio', audioBlob, `feedback_${feedbackId}.${fileExt}`);
+        formData.append('mode', 'verbatim');
+        formData.append('diarization', 'true');
+
+        // Use public gateway URL via Vite env, falling back to relative path
+        const transcribeEndpoint =
+          import.meta.env.VITE_TRANSCRIPTION_API || '/text-analysis/transcribe/';
+
+        const transcribeRes = await fetch(transcribeEndpoint, {
+          method: 'POST',
+          body: formData,
+        });
+
+        if (!transcribeRes.ok) {
+          throw new Error(`Transcription service error (${transcribeRes.status})`);
+        }
+
+        const result = await transcribeRes.json();
+        const generatedText = result?.transcript?.trim();
+
+        if (isMounted) {
+          if (generatedText) {
+            setAutoTranscripts((prev) => ({
+              ...prev,
+              [feedbackId]: generatedText,
+            }));
+          } else {
+            setTranscriptionErrors((prev) => ({
+              ...prev,
+              [feedbackId]: 'No speech detected in recording.',
+            }));
+          }
+        }
+      } catch (err) {
+        console.error('On-the-go transcription failed:', err);
+        if (isMounted) {
+          setTranscriptionErrors((prev) => ({
+            ...prev,
+            [feedbackId]: err?.message || 'Transcription failed.',
+          }));
+        }
+      } finally {
+        if (isMounted) {
+          setTranscribingAudio((prev) => ({ ...prev, [feedbackId]: false }));
+        }
+      }
+    };
+
+    transcribeAudioOnTheGo();
+
+    return () => {
+      isMounted = false;
+    };
+  }, [feedback._id, feedback.transcript, audioUrl, audioType, audioLoading, autoTranscripts]);
+
+  // Unified transcript value (backend transcript takes precedence, falls back to live transcript)
+  const effectiveTranscript =
+    (feedback.transcript && feedback.transcript.trim()) ||
+    autoTranscripts[feedback._id] ||
+    '';
+
+  const handleTranslate = async (feedbackItem) => {
+    const feedbackId = feedbackItem._id;
+    const defaultPlaceholderText = 'No transcript text available.';
 
     const textToTranslate =
-      (feedback.transcript && feedback.transcript.trim()) ||
-      (feedback.description && feedback.description.trim()) ||
+      effectiveTranscript ||
+      (feedbackItem.description && feedbackItem.description.trim()) ||
       defaultPlaceholderText;
 
     const targetLang = selectedLanguageMap[feedbackId] || SUPPORTED_LANGUAGES[0];
@@ -321,13 +434,13 @@ const ReportDashboard = () => {
     }
   };
 
-  const handleCustomerReportTranslate = async (feedback) => {
-    const feedbackId = feedback._id;
-    const defaultPlaceholderText = "No report text provided.";
+  const handleCustomerReportTranslate = async (feedbackItem) => {
+    const feedbackId = feedbackItem._id;
+    const defaultPlaceholderText = 'No report text provided.';
 
     const textToTranslate =
-      (feedback.description && feedback.description.trim()) ||
-      (feedback.transcript && feedback.transcript.trim()) ||
+      (feedbackItem.description && feedbackItem.description.trim()) ||
+      effectiveTranscript ||
       defaultPlaceholderText;
 
     const targetLang = crSelectedLangMap[feedbackId] || SUPPORTED_LANGUAGES[0];
@@ -385,7 +498,10 @@ const ReportDashboard = () => {
   const severity = meta.urgency_status || meta.severity || metrics.severity || audio.severity || 'low';
 
   const aiAssessment = metrics.ai_assessment_remark || 'No assessment available.';
-  const customerReport = feedback.description || feedback.transcript || 'No report text provided.';
+  const customerReport =
+    (feedback.description && feedback.description.trim()) ||
+    effectiveTranscript ||
+    (transcribingAudio[feedback._id] ? 'Transcribing audio...' : 'No report text provided.');
   const recommendedAction = metrics.recommended_action || audio.recommended_action || 'No action specified.';
 
   const distributionEntries = Object.entries(rawDistribution).sort(([, a], [, b]) => b - a);
@@ -435,16 +551,14 @@ const ReportDashboard = () => {
   const selectedIntervalLabel = selectedOption.label;
   const daysParam = selectedOption.daysParam;
 
-  // Construct dynamic Map URL based on selected time interval
-  const mapBaseUrl = import.meta.env.VITE_PURETRACE_MAP;
-  const dynamicMapUrl = `${mapBaseUrl}&time=${daysParam}`;
+  const mapBaseUrl = import.meta.env.VITE_PURETRACE_MAP || 'https://location-map-a89a.onrender.com/app/puretrace-map/';
+  const dynamicMapUrl = `${mapBaseUrl}?type=puretrace&time=${daysParam}`;
 
   return (
     <div className="min-h-screen lg:h-screen w-screen bg-[#FAF7F2] p-4 sm:p-6 pb-8 font-sans text-stone-800 flex flex-col overflow-y-auto lg:overflow-hidden box-border relative">
       
       {/* TWO-LEVEL HEADER */}
       <header className="shrink-0 border-b border-stone-200/80 pb-3 mb-3">
-        {/* ROW 1: BRANDING & PRIMARY METADATA */}
         <div className="flex justify-between items-center pb-2 flex-wrap gap-2">
           <div className="flex items-center gap-3">
             {clientInfo.splashLogoUrl ? (
@@ -456,7 +570,7 @@ const ReportDashboard = () => {
               />
             ) : (
               <img
-                src="/images/puretrace-logo.png"
+                src="/puretrace-logo.png"
                 alt="PureTrace"
                 className="h-7 w-auto object-contain hidden sm:block"
                 onError={(e) => { e.currentTarget.style.display = 'none'; }}
@@ -473,27 +587,26 @@ const ReportDashboard = () => {
                   <span className="text-stone-600">PURE</span>
                   <span className="text-[#32D583]">TRACE</span>
                 </span>
-              )} |
-              <span className="text-xs font-bold px-2 py-0.5 text-blue-800 border border-blue-100 hidden sm:inline">
+              )}
+              <span className="text-xs font-semibold px-2 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-100 hidden sm:inline">
                 Dashboard
               </span>
             </div>
           </div>
 
           <div className="flex items-center gap-3 text-xs text-stone-500 font-medium">
-            <span className="inline-flex items-center gap-1 text-emerald-700 font-medium bg-emerald-50/80 border border-emerald-200/60 rounded-md px-2 py-0.5">
-              <RefreshCw className={`w-3 h-3 ${isRefreshing ? 'animate-spin' : ''}`} />
-              Live (3s)
-            </span>
             {rawId && (
               <span className="bg-stone-100 border border-stone-200 rounded-md px-2 py-0.5 text-stone-700">
                 QR Code ID: <strong className="text-stone-900">{rawId}</strong>
               </span>
             )}
+            <span className="inline-flex items-center gap-1 text-emerald-700 font-medium bg-emerald-50/80 border border-emerald-200/60 rounded-md px-2 py-0.5">
+              <RefreshCw className={`w-3 h-3 ${isRefreshing ? 'animate-spin' : ''}`} />
+              Live (3s)
+            </span>
           </div>
         </div>
 
-        {/* ROW 2: ACTION TOOLBAR & SUMMARY */}
         <div className="flex justify-between items-center pt-2 border-t border-stone-100 flex-wrap gap-2">
           <div className="flex items-center gap-3">
             <span className="text-xs text-stone-500 font-medium">
@@ -690,9 +803,20 @@ const ReportDashboard = () => {
                         </span>
                         <h3 className="text-xs font-bold text-stone-800 mb-1">Semantic Content</h3>
                         <div className="p-2.5 bg-stone-50 rounded-lg border border-stone-200/80">
-                          <p className="text-[11px] text-stone-700 font-mono break-all leading-snug">
-                            {feedback.transcript || "No transcript text available."}
-                          </p>
+                          {transcribingAudio[feedback._id] ? (
+                            <div className="flex items-center gap-2 text-[11px] text-stone-500">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+                              Transcribing audio...
+                            </div>
+                          ) : effectiveTranscript ? (
+                            <p className="text-[11px] text-stone-700 font-mono break-all leading-snug">
+                              {effectiveTranscript}
+                            </p>
+                          ) : (
+                            <p className="text-[11px] text-stone-500 italic leading-snug">
+                              {transcriptionErrors[feedback._id] || 'No transcript text available.'}
+                            </p>
+                          )}
                         </div>
                       </div>
 
@@ -816,10 +940,12 @@ const ReportDashboard = () => {
                           <p className="text-[10px] text-red-600 font-medium">⚠️ {audioError}</p>
                         ) : audioUrl ? (
                           <audio
+                            key={audioUrl}
                             controls
-                            src={audioUrl}
+                            preload="metadata"
                             className="w-full h-8 rounded-lg outline-none focus:ring-0"
                           >
+                            <source src={audioUrl} type={audioType} />
                             Your browser does not support the audio element.
                           </audio>
                         ) : (

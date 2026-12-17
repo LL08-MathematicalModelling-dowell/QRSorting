@@ -1,33 +1,27 @@
-import kafka from '../services/kafkaService.js';
 import Datacubeservices from '../services/datacubeServices.js';
-import { v4 as uuidv4 } from "uuid";
 import { formatDate } from '../utils/helper.js';
 
 const datacube = new Datacubeservices(process.env.VITE_DATACUBE_API_KEY);
-
-async function sendtoKafka(data) {
-    const producer = kafka.producer();
-    await producer.connect();
-    await producer.send({
-            topic: process.env.KAFKA_TOPIC,
-            messages: [{
-                "key": uuidv4(),
-                // "value": JSON.stringify({"name":"Exhibitor1","scans":"scans"})
-                "value": JSON.stringify(data)
-            }],
-               
-        });
-
-}
-
 export async function createScan(req, res) {
     const data = {
         ...req.body,
         dataType: "newScan"
     };
-    sendtoKafka(data);
-    console.log("This is the data:", data)
-    res.status(200).json({ success: true, message: "Scan successfully sent to consumer" });
+    data.orderId = (data.orderId).toLowerCase();
+    const dbID = process.env.SCAN_DATABASE_ID
+    const datetime = new Date(data.scannedAt)
+    const collId = formatDate(datetime)
+    console.log(`Datetime: ${datetime}`);
+    console.log(`DATABASE ID is:${dbID}, collId is: ${collId}`);
+    const response = await datacube.dataInsertion(dbID, collId, data);
+    if (response.success) {
+        console.log('Scan inserted successfully in datacube:', response);
+        return res.status(200).json({ success: true, message: "Scan saved successfully" });
+    } else {
+        console.error('Error inserting scanneddata:', response.error);
+        return res.status(400).json({ success: false, message: "Failed to save scan" });
+    }
+    
 }
 
 export async function getScansForDate(req, res) {

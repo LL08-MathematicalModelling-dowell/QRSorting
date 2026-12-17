@@ -1,27 +1,6 @@
-import kafka from '../services/kafkaService.js';
 import Datacubeservices from '../services/datacubeServices.js';
-import { v4 as uuidv4 } from "uuid";
-import QRCodeGenerator from '../services/qrcodeService.js';
-
 
 const datacube = new Datacubeservices(process.env.VITE_DATACUBE_API_KEY);
-
-async function sendtoKafka(data) {
-    const producer = kafka.producer({
-        maxRequestSize: 52428800
-    });
-    await producer.connect();
-    await producer.send({
-        topic: process.env.KAFKA_TOPIC,
-        messages: [{
-            "key": uuidv4(),
-            "value": JSON.stringify(data)
-        }],
-
-    });
-
-}
-
 export async function createOrder(req, res) {
     try {
         console.log("Inside create order backend");
@@ -30,14 +9,25 @@ export async function createOrder(req, res) {
         let payload = {
             ...req.body,
             localtime: new Date().toISOString(),
-            dataType: "newOrder",
         };
 
-        console.log("This is the topic:", process.env.KAFKA_TOPIC)
         try {
-            await sendtoKafka(payload);
+            payload.orderId = (payload.orderId).toLowerCase();
+            console.log("ORDER ID:", payload.orderId);
 
-            res.status(200).json({ success: true, message: "Order sent for processing" });
+            const dbID = process.env.MASTER_DATABASE_ID
+            const orderId = payload.orderId
+            const collId = orderId.slice(-4)
+            console.log(`DATABASE ID is:${dbID}, collId is: ${collId}`);
+            const response = await datacube.dataInsertion(dbID, collId, payload);
+            if (response.success) {
+                console.log('Order Details inserted successfully in datacube:', response);
+                return res.status(200).json({ success: true, message: "Order sent for processing" });
+            } else {
+                console.error('Error inserting data:', response.error);
+                return response
+            }
+
         } catch (err) {
             console.error("❌ Failed to send order to Kafka", err);
             res.status(500).json({ error: "Failed to order" });
