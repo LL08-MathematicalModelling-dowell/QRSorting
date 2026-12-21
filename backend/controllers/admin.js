@@ -1,33 +1,7 @@
 import { createFinancialYear, decryptPayload } from "../utils/helper.js";
-import kafka from '../services/kafkaService.js';
 import Datacubeservices from '../services/datacubeServices.js';
-import { v4 as uuidv4 } from "uuid";
 
 const datacube = new Datacubeservices(process.env.VITE_DATACUBE_API_KEY);
-
-async function sendtoKafka(data) {
-    const producer = kafka.producer({
-        maxRequestSize: 52428800
-    });
-    await producer.connect();
-    await producer.send({
-        topic: process.env.KAFKA_TOPIC,
-        messages: [{
-            "key": uuidv4(),
-            // "value": JSON.stringify({"name":"Exhibitor1","scans":"scans"})
-            "value": JSON.stringify(data)
-        }],
-
-    });
-
-}
-
-
-export const createFinancialYearController = async (req, res) => {
-    const year = req.body.year;
-    const response = await createFinancialYear(year);
-    res.status(201).json(response);
-};
 
 export async function verifyMerchant(req, res) {
 
@@ -57,16 +31,21 @@ export async function registerMerchant(req, res) {
     let payload = {
         ...req.body,
         localtime: new Date().toISOString(),
-        dataType: "newMerchant",
     };
-
-    console.log("This is the topic:", process.env.KAFKA_TOPIC)
     try {
-        await sendtoKafka(payload);
+        console.log("This is the merchant data to be saved:", payload)
 
-        res.status(201).json({ success: true, message: "Merchant registeration details sent successfully" });
+        const response = await datacube.dataInsertion(process.env.MASTER_DATABASE_ID, process.env.MERCHANT_COLL, payload);
+        if (response.success) {
+            console.log('Merchant Details inserted successfully in datacube:', response);
+            return res.status(201).json({ success: true, message: "Merchant registeration successful" });
+        } else {
+            console.error('Error inserting data:', response.error);
+            return res.status(400).json({ success: false, message: "Failed to register merchant" });
+        }
+
     } catch (err) {
-        console.error("❌ Failed to send merchant details to Kafka", err);
+        console.error("❌ Failed to save details to datacube", err);
         res.status(500).json({ error: "Failed to register" });
     }
 }

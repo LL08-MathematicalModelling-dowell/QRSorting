@@ -1,39 +1,6 @@
 version: '3.8'
 
 services:
-  # Kafka Service
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.5.0
-    environment:
-      ZOOKEEPER_CLIENT_PORT: 2181
-      ZOOKEEPER_TICK_TIME: 2000
-    ports:
-      - "2181:2181"
-    networks:
-      - app-network
-    restart: unless-stopped
-
-  kafka:
-    image: confluentinc/cp-kafka:7.5.0
-    depends_on:
-      - zookeeper
-    ports:
-      - "9092:9092"
-      - "29092:29092"
-    environment:
-      KAFKA_BROKER_ID: ${KAFKA_BROKER_ID}
-      KAFKA_ZOOKEEPER_CONNECT: ${KAFKA_ZOOKEEPER_CONNECT}
-      KAFKA_LISTENERS: ${KAFKA_LISTENERS}
-      KAFKA_ADVERTISED_LISTENERS: ${KAFKA_ADVERTISED_LISTENERS}
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: ${KAFKA_LISTENER_SECURITY_PROTOCOL_MAP}
-      KAFKA_INTER_BROKER_LISTENER_NAME: ${KAFKA_INTER_BROKER_LISTENER_NAME}
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: ${KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR}
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: ${KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR}
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: ${KAFKA_TRANSACTION_STATE_LOG_MIN_ISR}
-    networks:
-      - app-network
-    restart: unless-stopped
-
   # Backend Service
   backend:
     build: ./backend
@@ -43,31 +10,9 @@ services:
       - path: ./.env
     environment:
       PORT: ${PORT}
-      KAFKA_TOPIC: ${KAFKA_TOPIC}
-      KAFKA_BROKER: ${KAFKA_BROKER}
-    depends_on:
-      - kafka
-      - redis
     networks:
       - app-network
     restart: unless-stopped
-
-  # Kafka Consumer/Processor Service
-  consumer:
-    build: ./consumer
-    environment:
-      KAFKA_BROKER: ${KAFKA_BROKER}
-      BACKEND_API_URL: ${BACKEND_API_URL}
-      # - REDIS_URL=redis://redis:6379
-    env_file: 
-      - path: ./.env
-    depends_on:
-      - kafka
-      - backend
-      - redis
-    networks:
-      - app-network
-    restart: always
 
   # Frontend Service
   frontend:
@@ -100,79 +45,6 @@ services:
       - app-network
     restart: unless-stopped
 
-  # Redis for caching (optional but recommended)
-  redis:
-    image: redis:alpine
-    ports:
-      - "6379:6379"
-    networks:
-      - app-network
-    restart: unless-stopped
-
-  # Monitoring (optional)
-  kafka-ui:
-    image: provectuslabs/kafka-ui:latest
-    ports:
-      - "8080:8080"
-    environment:
-      KAFKA_CLUSTERS_0_NAME: local
-      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
-    depends_on:
-      - kafka
-    networks:
-      - app-network
-
-  # medical-backend:
-  #   build: ../medical-labelling/backend
-  #   profiles:
-  #     - medical
-  #   env_file:
-  #     - ../medical-labelling/.env
-  #   environment:
-  #     PORT: 5001
-  #     KAFKA_BROKER: kafka:9092
-  #   depends_on:
-  #     - kafka
-  #     - redis
-  #   networks:
-  #     - app-network
-  #   restart: unless-stopped
-
-  # medical-consumer:
-  #   build: ../medical-labelling/consumer
-  #   profiles:
-  #     - medical
-  #   env_file:
-  #     - ../medical-labelling/.env
-  #   environment:
-  #     KAFKA_BROKER: kafka:9092
-  #     BACKEND_API_URL: http://medical-backend:5001
-  #   depends_on:
-  #     - kafka
-  #     - medical-backend
-  #     - redis
-  #   networks:
-  #     - app-network
-  #   restart: always
-
-  # medical-frontend:
-  #   build: ../medical-labelling/frontend
-  #   profiles:
-  #     - medical
-  #   env_file:
-  #     - ../medical-labelling/.env
-  #   depends_on:
-  #     - medical-backend
-  #   networks:
-  #     - app-network
-  #   restart: unless-stopped
-
 networks:
   app-network:
     driver: bridge
-
-volumes:
-  kafka-data:
-    driver: local
-  zookeeper-data:
-    driver: local
