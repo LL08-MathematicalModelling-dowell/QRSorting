@@ -106,7 +106,8 @@ const ReportDashboard = () => {
 
   // Audio Player States
   const [audioUrl, setAudioUrl] = useState(null);
-  const [audioType, setAudioType] = useState('audio/webm');
+  const [audioType, setAudioType] = useState('audio/wav');
+  const [audioOwnerId, setAudioOwnerId] = useState(null);
   const [audioLoading, setAudioLoading] = useState(false);
   const [audioError, setAudioError] = useState(null);
 
@@ -115,6 +116,7 @@ const ReportDashboard = () => {
   const [transcribingAudio, setTranscribingAudio] = useState({});
   const [transcriptionErrors, setTranscriptionErrors] = useState({});
   const attemptedTranscriptionsRef = useRef(new Set());
+  const datacubeDomain = import.meta.env.VITE_DATACUBE_DOMAIN;
 
   // Fetch Client Info once on mount
   useEffect(() => {
@@ -123,7 +125,7 @@ const ReportDashboard = () => {
     let isMounted = true;
     const fetchClientInfo = async () => {
       try {
-        const res = await fetch(`https://location-map-a89a.onrender.com/api/get_client_info/${rawId}`);
+        const res = await fetch(`${import.meta.env.VITE_CLIENT_INFO_API}${rawId}`);
         if (res.ok) {
           const data = await res.json();
           if (data && data.success && isMounted) {
@@ -149,7 +151,7 @@ const ReportDashboard = () => {
   }, [rawId]);
 
   // Core data fetching logic
-  const fetchFeedbackAndMetadata = useCallback(
+  const fetchFeedbacks = useCallback(
     async (isInitial = false) => {
       if (!qrId) {
         setError('QR code ID is missing from URL.');
@@ -167,35 +169,9 @@ const ReportDashboard = () => {
         const response = await productFeedbackAPI.getProductFeedbacks(qrId);
         const feedbackList = response.feedbacks || [];
 
-        const feedbacksWithMetadata = await Promise.all(
-          feedbackList.map(async (feedback) => {
-            try {
-              const metaRes = await fetch(
-                `${import.meta.env.VITE_METADATA_API}?qrId=${qrId}&feedbackId=${feedback._id}`,
-                {
-                  method: 'GET',
-                  headers: { 'Content-Type': 'application/json' },
-                }
-              );
-
-              if (metaRes.ok) {
-                const metadata = await metaRes.json();
-                const metadataItem = Array.isArray(metadata)
-                  ? metadata.find((m) => m.feedback_id === feedback._id || m.qrId === qrId) || metadata[0]
-                  : metadata;
-
-                return { ...feedback, metadata: metadataItem || {} };
-              }
-            } catch (err) {
-              console.error(`Error fetching metadata for feedback ${feedback._id}:`, err);
-            }
-            return { ...feedback, metadata: {} };
-          })
-        );
-
-        const sortedFeedbacks = [...feedbacksWithMetadata].sort((a, b) => {
-          const dateA = parseTimestamp(a.submitted_at || a.metadata?.submitted_at || a.metadata?.date) || new Date(0);
-          const dateB = parseTimestamp(b.submitted_at || b.metadata?.submitted_at || b.metadata?.date) || new Date(0);
+        const sortedFeedbacks = [...feedbackList].sort((a, b) => {
+          const dateA = parseTimestamp(a.submitted_at) || new Date(0);
+          const dateB = parseTimestamp(b.submitted_at) || new Date(0);
           return dateB - dateA;
         });
 
@@ -214,21 +190,21 @@ const ReportDashboard = () => {
   );
 
   useEffect(() => {
-    fetchFeedbackAndMetadata(true);
+    fetchFeedbacks(true);
 
     const intervalId = setInterval(() => {
-      fetchFeedbackAndMetadata(false);
+      fetchFeedbacks(false);
     }, 3000);
 
     return () => clearInterval(intervalId);
-  }, [fetchFeedbackAndMetadata]);
+  }, [fetchFeedbacks]);
 
   const filteredFeedbacks = useMemo(() => {
     const now = Date.now();
     const cutoffTime = now - selectedIntervalHours * 60 * 60 * 1000;
 
     return feedbacks.filter((item) => {
-      const itemDate = parseTimestamp(item.submitted_at || item.metadata?.submitted_at || item.metadata?.date);
+      const itemDate = parseTimestamp(item.submitted_at);
       if (!itemDate) return true;
       return itemDate.getTime() >= cutoffTime;
     });
@@ -243,33 +219,34 @@ const ReportDashboard = () => {
   const feedback = filteredFeedbacks[selectedIndex] || filteredFeedbacks[0] || {};
   const gridfsFileId =
     feedback.gridfs_file_id ||
-    feedback.audio_analysis?.gridfs_file_id ||
-    feedback.metadata?.gridfs_file_id;
+    feedback.audio_analysis?.gridfs_file_id;
 
   // Fetch signed audio URL when active feedback changes
   useEffect(() => {
     let isMounted = true;
+    const currentFeedbackId = feedback._id;
+
+    // Immediately clear stale audio from previously selected feedback
+    setAudioUrl(null);
+    setAudioOwnerId(null);
+    setAudioError(null);
 
     const fetchAudioSignedUrl = async () => {
-      if (!gridfsFileId) {
-        setAudioUrl(null);
-        setAudioError(null);
+      if (!gridfsFileId || !currentFeedbackId) {
         return;
       }
 
       try {
         setAudioLoading(true);
-        setAudioError(null);
-
         const response = await merchantOrderAPI.getMediaFiles(gridfsFileId);
-        const fileData = response?.fileData || response?.data?.fileData || response?.data || {};
-        const signedUrl = fileData?.signed_url || response?.signed_url;
-        const contentType = fileData?.content_type || 'audio/webm';
+        const signedUrl = response?.data?.signed_url;
+        const contentType = response?.data?.content_type || 'audio/wav';
 
         if (isMounted) {
           if (signedUrl) {
-            setAudioUrl(signedUrl);
+            setAudioUrl(datacubeDomain + signedUrl);
             setAudioType(contentType);
+            setAudioOwnerId(currentFeedbackId);
           } else {
             setAudioError('Audio file URL not available.');
           }
@@ -291,9 +268,9 @@ const ReportDashboard = () => {
     return () => {
       isMounted = false;
     };
-  }, [gridfsFileId, feedback._id]);
+  }, [gridfsFileId, feedback._id, datacubeDomain]);
 
-  // Automatic Fallback Transcription when feedback has no transcript and audioUrl is ready
+  // Automatic Fallback Transcription when feedback has no transcript and matching audioUrl is ready
   useEffect(() => {
     const feedbackId = feedback._id;
     const existingTranscript = feedback.transcript && feedback.transcript.trim();
@@ -301,6 +278,7 @@ const ReportDashboard = () => {
     if (
       !feedbackId ||
       !audioUrl ||
+      audioOwnerId !== feedbackId ||
       audioLoading ||
       existingTranscript ||
       autoTranscripts[feedbackId] ||
@@ -309,7 +287,6 @@ const ReportDashboard = () => {
       return;
     }
 
-    let isMounted = true;
     attemptedTranscriptionsRef.current.add(feedbackId);
 
     const transcribeAudioOnTheGo = async () => {
@@ -324,9 +301,24 @@ const ReportDashboard = () => {
         }
         const audioBlob = await audioResponse.blob();
 
-        // 2. Normalize filename extension to mp3 or webm as expected by the API
-        const rawSubtype = (audioType.split('/')[1] || 'webm').split(';')[0].toLowerCase();
-        const fileExt = rawSubtype === 'mpeg' || rawSubtype === 'mp3' ? 'mp3' : 'webm';
+        // 2. Use actual Blob MIME type returned by the stream
+        const detectedMime = (audioBlob.type || audioType || 'audio/wav')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+
+        const mimeToExt = {
+          'audio/wav': 'wav',
+          'audio/x-wav': 'wav',
+          'audio/wave': 'wav',
+          'audio/mpeg': 'mp3',
+          'audio/mp3': 'mp3',
+          'audio/webm': 'webm',
+          'audio/ogg': 'ogg',
+          'audio/mp4': 'm4a',
+          'audio/x-m4a': 'm4a',
+        };
+        const fileExt = mimeToExt[detectedMime] || 'wav';
 
         // 3. Build multipart FormData payload
         const formData = new FormData();
@@ -334,11 +326,7 @@ const ReportDashboard = () => {
         formData.append('mode', 'verbatim');
         formData.append('diarization', 'true');
 
-        // Use public gateway URL via Vite env, falling back to relative path
-        const transcribeEndpoint =
-          import.meta.env.VITE_TRANSCRIPTION_API || '/text-analysis/transcribe/';
-
-        const transcribeRes = await fetch(transcribeEndpoint, {
+        const transcribeRes = await fetch(import.meta.env.VITE_TRANSCRIPTION_API, {
           method: 'POST',
           body: formData,
         });
@@ -348,42 +336,32 @@ const ReportDashboard = () => {
         }
 
         const result = await transcribeRes.json();
-        const generatedText = result?.transcript?.trim();
+        const generatedText = (result?.data?.transcript || result?.transcript || '').trim();
 
-        if (isMounted) {
-          if (generatedText) {
-            setAutoTranscripts((prev) => ({
-              ...prev,
-              [feedbackId]: generatedText,
-            }));
-          } else {
-            setTranscriptionErrors((prev) => ({
-              ...prev,
-              [feedbackId]: 'No speech detected in recording.',
-            }));
-          }
+        if (generatedText) {
+          setAutoTranscripts((prev) => ({
+            ...prev,
+            [feedbackId]: generatedText,
+          }));
+        } else {
+          setTranscriptionErrors((prev) => ({
+            ...prev,
+            [feedbackId]: 'No speech detected in recording.',
+          }));
         }
       } catch (err) {
         console.error('On-the-go transcription failed:', err);
-        if (isMounted) {
-          setTranscriptionErrors((prev) => ({
-            ...prev,
-            [feedbackId]: err?.message || 'Transcription failed.',
-          }));
-        }
+        setTranscriptionErrors((prev) => ({
+          ...prev,
+          [feedbackId]: err?.message || 'Transcription failed.',
+        }));
       } finally {
-        if (isMounted) {
-          setTranscribingAudio((prev) => ({ ...prev, [feedbackId]: false }));
-        }
+        setTranscribingAudio((prev) => ({ ...prev, [feedbackId]: false }));
       }
     };
 
     transcribeAudioOnTheGo();
-
-    return () => {
-      isMounted = false;
-    };
-  }, [feedback._id, feedback.transcript, audioUrl, audioType, audioLoading, autoTranscripts]);
+  }, [feedback._id, feedback.transcript, audioUrl, audioOwnerId, audioType, audioLoading, autoTranscripts]);
 
   // Unified transcript value (backend transcript takes precedence, falls back to live transcript)
   const effectiveTranscript =
@@ -487,15 +465,14 @@ const ReportDashboard = () => {
 
   if (error) return <div className="h-screen flex items-center justify-center text-red-600 font-sans">{error}</div>;
 
-  const meta = feedback.metadata || {};
   const metrics = feedback.dashboard_metrics || {};
   const audio = feedback.audio_analysis || {};
   const transcript = feedback.transcript_analysis || {};
   const rawDistribution = feedback.raw_emotion_distribution || {};
 
-  const locationInfo = meta.location || meta.room || feedback.room_number || `Batch ${feedback.batch_id || 'N/A'}`;
-  const locationExtra = meta.extra_info || (feedback.qr_id ? `QR: ${feedback.qr_id}` : '');
-  const severity = meta.urgency_status || meta.severity || metrics.severity || audio.severity || 'low';
+  const locationInfo = feedback.room_number || `Batch ${feedback.batch_id || 'N/A'}`;
+  const locationExtra = feedback.qr_id ? `QR: ${feedback.qr_id}` : '';
+  const severity = metrics.severity || audio.severity || 'low';
 
   const aiAssessment = metrics.ai_assessment_remark || 'No assessment available.';
   const customerReport =
@@ -530,8 +507,7 @@ const ReportDashboard = () => {
           className="w-full lg:w-auto appearance-none bg-white hover:bg-stone-50 border border-stone-200 text-stone-800 font-medium text-xs rounded-lg pl-3 pr-8 py-1.5 focus:outline-none cursor-pointer shadow-xs transition"
         >
           {filteredFeedbacks.map((item, idx) => {
-            const dateStr = item.submitted_at || item.metadata?.submitted_at || item.metadata?.date;
-            const timeFormatted = getFormattedTimeString(dateStr);
+            const timeFormatted = getFormattedTimeString(item.submitted_at);
             const itemSeverity = item.dashboard_metrics?.severity || 'low';
             const feedbackNumber = filteredFeedbacks.length - idx;
 
@@ -551,8 +527,8 @@ const ReportDashboard = () => {
   const selectedIntervalLabel = selectedOption.label;
   const daysParam = selectedOption.daysParam;
 
-  const mapBaseUrl = import.meta.env.VITE_PURETRACE_MAP || 'https://location-map-a89a.onrender.com/app/puretrace-map/';
-  const dynamicMapUrl = `${mapBaseUrl}?type=puretrace&time=${daysParam}`;
+  const mapBaseUrl = import.meta.env.VITE_PURETRACE_MAP;
+  const dynamicMapUrl = `${mapBaseUrl}&time=${daysParam}`;
 
   return (
     <div className="min-h-screen lg:h-screen w-screen bg-[#FAF7F2] p-4 sm:p-6 pb-8 font-sans text-stone-800 flex flex-col overflow-y-auto lg:overflow-hidden box-border relative">
